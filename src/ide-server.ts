@@ -17,6 +17,7 @@ export class IDEServer {
   private httpServer: ReturnType<ReturnType<typeof express>['listen']> | undefined;
   private port: number = 0;
   private authToken: string = '';
+  private connectionFile: string | undefined;
   private context: vscode.ExtensionContext | undefined;
   private transports: Map<string, StreamableHTTPServerTransport> = new Map();
   private mcpServer: McpServer | undefined;
@@ -192,8 +193,7 @@ export class IDEServer {
 
   private async writeConnectionInfo(): Promise<void> {
     const configDir = path.join(os.tmpdir(), 'pi-companion');
-    const pid = process.ppid || process.pid;
-    const infoFile = path.join(configDir, `connection-${pid}.json`);
+    const infoFile = path.join(configDir, `connection-${process.pid}-${this.port}.json`);
 
     try {
       await fs.promises.mkdir(configDir, { recursive: true });
@@ -204,6 +204,7 @@ export class IDEServer {
       };
       await fs.promises.writeFile(infoFile, JSON.stringify(info, null, 2));
       await fs.promises.chmod(infoFile, 0o600);
+      this.connectionFile = infoFile;
       this.log(`Wrote connection info to ${infoFile}`);
     } catch (error) {
       this.log(`Failed to write connection info: ${error}`);
@@ -369,10 +370,10 @@ export class IDEServer {
     }
 
     // Clean up connection file
-    const configDir = path.join(os.tmpdir(), 'pi-companion');
-    const pid = process.ppid || process.pid;
-    const infoFile = path.join(configDir, `connection-${pid}.json`);
-    fs.promises.unlink(infoFile).catch(() => {});
+    if (this.connectionFile) {
+      await fs.promises.unlink(this.connectionFile).catch(() => {});
+      this.connectionFile = undefined;
+    }
 
     this.log('Server stopped');
   }

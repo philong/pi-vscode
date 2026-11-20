@@ -4,7 +4,7 @@
  * Connects to the VS Code extension via SSE for real-time context updates.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import * as fs from "fs";
 import * as path from "path";
@@ -79,32 +79,71 @@ function ensureVSCodeExtensionInstalled(ctx: ExtensionContext): void {
   }
 }
 
-function readLatestConnectionInfo(): ConnectionInfo | undefined {
-  try {
-    const files = fs.readdirSync(CONNECTION_DIR);
-    const connectionFiles = files
-      .filter((f) => f.startsWith("connection-") && f.endsWith(".json"))
-      .map((f) => ({
-        path: path.join(CONNECTION_DIR, f),
-        mtime: fs.statSync(path.join(CONNECTION_DIR, f)).mtime.getTime(),
-      }))
-      .sort((a, b) => b.mtime - a.mtime);
+function getSessionCwd(): string {
+  return currentCtx?.cwd || process.cwd();
+}
 
-    for (const file of connectionFiles) {
-      try {
-        const content = fs.readFileSync(file.path, "utf-8");
-        const info = JSON.parse(content) as ConnectionInfo;
-        if (typeof info.port === "number" && info.port > 0) {
-          return info;
-        }
-      } catch {
-        // Ignore malformed files and try the next one.
-      }
-    }
+function parseWorkspaceFolders(workspacePath: string | undefined): string[] {
+  return workspacePath ? workspacePath.split(path.delimiter).filter(Boolean) : [];
+}
+
+function normalizePath(targetPath: string): string {
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(targetPath);
   } catch {
-    // No connection files found.
+    resolved = path.resolve(targetPath);
   }
-  return undefined;
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isSubpathOrEqual(childPath: string, parentPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function bestWorkspaceMatchLength(cwd: string, workspacePath: string | undefined): number {
+  const folders = parseWorkspaceFolders(workspacePath);
+  if (folders.length === 0) return -1;
+
+  const normalizedCwd = normalizePath(cwd);
+  let best = -1;
+  for (const folder of folders) {
+    const normalizedFolder = normalizePath(folder);
+    if (isSubpathOrEqual(normalizedCwd, normalizedFolder)) {
+      best = Math.max(best, normalizedFolder.length);
+    }
+  }
+  return best;
+}
+
+function readMatchingConnections(cwd: string): ConnectionInfo[] {
+  let files: string[];
+  try {
+    files = fs.readdirSync(CONNECTION_DIR);
+  } catch {
+    return [];
+  }
+
+  const candidates: Array<{ info: ConnectionInfo; matchLength: number; mtime: number }> = [];
+  for (const f of files) {
+    if (!f.startsWith("connection-") || !f.endsWith(".json")) continue;
+    const filePath = path.join(CONNECTION_DIR, f);
+    try {
+      const mtime = fs.statSync(filePath).mtime.getTime();
+      const content = fs.readFileSync(filePath, "utf-8");
+      const info = JSON.parse(content) as ConnectionInfo;
+      if (typeof info.port !== "number" || info.port <= 0) continue;
+      const matchLength = bestWorkspaceMatchLength(cwd, info.workspacePath);
+      if (matchLength < 0) continue;
+      candidates.push({ info, matchLength, mtime });
+    } catch {
+      // Ignore malformed, unreadable, or vanished connection files.
+    }
+  }
+
+  candidates.sort((a, b) => b.matchLength - a.matchLength || b.mtime - a.mtime);
+  return candidates.map((c) => c.info);
 }
 
 function isPortAlive(port: number): Promise<boolean> {
@@ -131,11 +170,21 @@ function isPortAlive(port: number): Promise<boolean> {
 }
 
 async function getLivePort(): Promise<number | undefined> {
+  const cwd = getSessionCwd();
   const envPort = Number(process.env.PI_COMPANION_PORT);
-  if (envPort > 0 && (await isPortAlive(envPort))) return envPort;
-  const info = readLatestConnectionInfo();
-  if (!info) return undefined;
-  return (await isPortAlive(info.port)) ? info.port : undefined;
+  const envWorkspace = process.env.PI_COMPANION_WORKSPACE_PATH;
+  if (
+    envPort > 0 &&
+    (!envWorkspace || bestWorkspaceMatchLength(cwd, envWorkspace) >= 0) &&
+    (await isPortAlive(envPort))
+  ) {
+    return envPort;
+  }
+
+  for (const info of readMatchingConnections(cwd)) {
+    if (await isPortAlive(info.port)) return info.port;
+  }
+  return undefined;
 }
 
 function setWidget(text: string): void {
@@ -191,8 +240,8 @@ function updateWidget(): void {
   setWidget(filenames.join(", "));
 }
 
-async function connectSSE(): Promise<void> {
-  const port = await getLivePort();
+async function connectSSE(initialPort?: number): Promise<void> {
+  const port = initialPort ?? (await getLivePort());
   if (!currentCtx) return;
   if (!port) {
     scheduleReconnect();
@@ -284,16 +333,22 @@ export default function (pi: ExtensionAPI) {
     currentCtx = ctx;
     ensureVSCodeExtensionInstalled(ctx);
 
+    const cwd = getSessionCwd();
+    const envWorkspace = process.env.PI_COMPANION_WORKSPACE_PATH;
+    const envWorkspaceMismatch = Boolean(envWorkspace && bestWorkspaceMatchLength(cwd, envWorkspace) < 0);
     const port = await getLivePort();
+    if (!currentCtx) return;
+
     if (port) {
-      await connectSSE();
-    } else if (isRunningInVSCode()) {
+      await connectSSE(port);
+    } else if (isRunningInVSCode() && !envWorkspaceMismatch) {
       ctx.ui.notify("PI Companion: VS Code companion server not running. Run 'PI Companion: Start Server' in VS Code.", "warning");
     }
   });
 
   pi.on("session_shutdown", async () => {
     currentCtx = undefined;
+    currentContext = undefined;
     isConnected = false;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
