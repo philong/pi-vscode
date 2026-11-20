@@ -120,3 +120,23 @@ test("stop removes the editor listeners added by start", async () => {
   await server.stop();
   assert.equal(vscode.events.selection.listeners.size, before);
 });
+
+test("keeps separate connection files for concurrent servers and removes only its own on stop", async () => {
+  const connectionDir = path.join(tmp, "pi-companion");
+  const first = await startServer();
+  const second = await startServer();
+  try {
+    const files = fs.readdirSync(connectionDir).filter((f) => f.startsWith("connection-") && f.endsWith(".json"));
+    assert.equal(files.length, 2);
+    assert.ok(files.some((f) => f.endsWith(`-${first.port}.json`)));
+    assert.ok(files.some((f) => f.endsWith(`-${second.port}.json`)));
+
+    await first.server.stop();
+    const remaining = fs.readdirSync(connectionDir).filter((f) => f.startsWith("connection-") && f.endsWith(".json"));
+    assert.equal(remaining.length, 1);
+    assert.ok(remaining[0].endsWith(`-${second.port}.json`));
+  } finally {
+    await first.server.stop();
+    await second.server.stop();
+  }
+});

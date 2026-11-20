@@ -17,6 +17,7 @@ const rawWidgets = [];
 const notifications = [];
 const placements = [];
 const ctx = {
+  cwd: "/ws",
   ui: {
     setWidget: (_key, content, options) => {
       if (content === undefined) {
@@ -46,7 +47,7 @@ function contextFor(file) {
   };
 }
 
-function startServer(onStream, connectionFile = "connection-1.json") {
+function startServer(onStream, connectionFile = "connection-1.json", workspacePath = "/ws") {
   const sockets = new Set();
   const server = http.createServer((req, res) => {
     if (req.url === "/context") {
@@ -67,9 +68,10 @@ function startServer(onStream, connectionFile = "connection-1.json") {
       fs.mkdirSync(connectionDir, { recursive: true });
       fs.writeFileSync(
         path.join(connectionDir, connectionFile),
-        JSON.stringify({ port: server.address().port, workspacePath: "/ws", authToken: "t" }),
+        JSON.stringify({ port: server.address().port, workspacePath, authToken: "t" }),
       );
       resolve({
+        port: server.address().port,
         stop: () => new Promise((r) => {
           for (const s of sockets) s.destroy();
           server.close(() => r());
@@ -329,6 +331,219 @@ test("does not connect after shutdown during start", async () => {
     assert.equal(openStreams, 0);
   } finally {
     await server.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("matches the VS Code window for the current workspace and ignores a newer different workspace", async () => {
+  const matching = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws-a/match.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws-a");
+  const other = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws-b/other.ts" }))}\n\n`);
+  }, "connection-2.json", "/ws-b");
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(connectionDir, "connection-2.json"), later, later);
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws-a" });
+    await waitFor(() => ["match.ts", "other.ts"].includes(lastWidget()));
+    assert.equal(lastWidget(), "match.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await matching.stop();
+    await other.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("matches when cwd is a subdirectory of the workspace", async () => {
+  const server = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws/sub.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws");
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws/packages/app" });
+    await waitFor(() => lastWidget() === "sub.ts");
+    assert.equal(lastWidget(), "sub.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await server.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("does not connect when no workspace matches, including prefix-collision paths", async () => {
+  let streamRequests = 0;
+  const server = await startServer((res) => {
+    streamRequests++;
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws/a.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws");
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws-other" });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(streamRequests, 0);
+    const result = await tools.get_ide_context.execute();
+    assert.match(result.content[0].text, /No IDE context available/);
+  } finally {
+    await handlers.session_shutdown();
+    await server.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("matches any folder in a multi-root workspace", async () => {
+  const workspacePath = ["/ws-a", "/ws-b"].join(path.delimiter);
+  const server = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws-b/multi.ts" }))}\n\n`);
+  }, "connection-1.json", workspacePath);
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws-b/src" });
+    await waitFor(() => lastWidget() === "multi.ts");
+    assert.equal(lastWidget(), "multi.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await server.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("prefers the more specific nested workspace over a newer parent workspace", async () => {
+  const nested = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws/packages/app/nested.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws/packages/app");
+  const root = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws/root.ts" }))}\n\n`);
+  }, "connection-2.json", "/ws");
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(connectionDir, "connection-2.json"), later, later);
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws/packages/app/src" });
+    await waitFor(() => ["nested.ts", "root.ts"].includes(lastWidget()));
+    assert.equal(lastWidget(), "nested.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await nested.stop();
+    await root.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("skips a newer stale matching connection file and connects to an older live server", async () => {
+  const live = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws/live.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws");
+  const closed = await startServer(() => {}, "connection-2.json", "/ws");
+  const deadPort = closed.port;
+  await closed.stop();
+  fs.writeFileSync(
+    path.join(connectionDir, "connection-2.json"),
+    JSON.stringify({ port: deadPort, workspacePath: "/ws", authToken: "t" }),
+  );
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(connectionDir, "connection-2.json"), later, later);
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws" });
+    await waitFor(() => lastWidget() === "live.ts");
+    assert.equal(lastWidget(), "live.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await live.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("ignores PI_COMPANION_PORT when PI_COMPANION_WORKSPACE_PATH mismatches cwd", async () => {
+  let otherStreams = 0;
+  const other = await startServer((res) => {
+    otherStreams++;
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws-other/other.ts" }))}\n\n`);
+  }, "connection-1.json", "/ws-other");
+  const matching = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/ws-match/match.ts" }))}\n\n`);
+  }, "connection-2.json", "/ws-match");
+
+  const savedPort = process.env.PI_COMPANION_PORT;
+  const savedWs = process.env.PI_COMPANION_WORKSPACE_PATH;
+  const savedTerm = process.env.TERM_PROGRAM;
+  const savedPath = process.env.PATH;
+
+  process.env.PI_COMPANION_PORT = String(other.port);
+  process.env.PI_COMPANION_WORKSPACE_PATH = "/ws-other";
+
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: "/ws-match" });
+    await waitFor(() => ["match.ts", "other.ts"].includes(lastWidget()));
+    assert.equal(lastWidget(), "match.ts");
+    assert.equal(otherStreams, 0);
+
+    await handlers.session_shutdown();
+    await matching.stop();
+
+    process.env.TERM_PROGRAM = "vscode";
+    process.env.PATH = "";
+    notifications.length = 0;
+    await handlers.session_start({}, { ...ctx, cwd: "/ws-unmatched" });
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(otherStreams, 0);
+    assert.ok(!notifications.some((m) => m.includes("server not running")));
+    const result = await tools.get_ide_context.execute();
+    assert.match(result.content[0].text, /No IDE context available/);
+  } finally {
+    if (savedPort === undefined) delete process.env.PI_COMPANION_PORT;
+    else process.env.PI_COMPANION_PORT = savedPort;
+    if (savedWs === undefined) delete process.env.PI_COMPANION_WORKSPACE_PATH;
+    else process.env.PI_COMPANION_WORKSPACE_PATH = savedWs;
+    if (savedTerm === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = savedTerm;
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+
+    await handlers.session_shutdown();
+    await matching.stop();
+    await other.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+  }
+});
+
+test("matches workspace across a symlink", async () => {
+  const realDir = path.join(tmp, "real-ws");
+  const linkDir = path.join(tmp, "link-ws");
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.symlinkSync(realDir, linkDir, "dir");
+
+  const server = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: path.join(realDir, "sym.ts") }))}\n\n`);
+  }, "connection-1.json", realDir);
+  try {
+    await handlers.session_start({}, { ...ctx, cwd: linkDir });
+    await waitFor(() => lastWidget() === "sym.ts");
+    assert.equal(lastWidget(), "sym.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await server.stop();
+    fs.rmSync(connectionDir, { recursive: true, force: true });
+    fs.rmSync(linkDir, { recursive: true, force: true });
+    fs.rmSync(realDir, { recursive: true, force: true });
+  }
+});
+
+test("falls back to process.cwd() when ctx.cwd is omitted", async () => {
+  const other = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: "/unrelated/other.ts" }))}\n\n`);
+  }, "connection-1.json", path.join(tmp, "unrelated"));
+  const matching = await startServer((res) => {
+    res.write(`data: ${JSON.stringify(contextFor({ path: path.join(process.cwd(), "cwd.ts") }))}\n\n`);
+  }, "connection-2.json", process.cwd());
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(connectionDir, "connection-1.json"), later, later);
+  try {
+    await handlers.session_start({}, { ui: ctx.ui });
+    await waitFor(() => ["cwd.ts", "other.ts"].includes(lastWidget()));
+    assert.equal(lastWidget(), "cwd.ts");
+  } finally {
+    await handlers.session_shutdown();
+    await matching.stop();
+    await other.stop();
     fs.rmSync(connectionDir, { recursive: true, force: true });
   }
 });
