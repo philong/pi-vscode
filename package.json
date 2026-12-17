@@ -4,7 +4,7 @@
   "description": "Share VS Code context with pi coding agent",
   "packageManager": "pnpm@12.30.1",
   "repository": "https://github.com/ravshansbox/pi-vscode",
-  "version": "0.2.0",
+  "version": "0.5.13",
   "publisher": "ravshansbox",
   "engines": {
     "vscode": "^1.107.0"

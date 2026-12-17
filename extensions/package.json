@@ -1,6 +1,6 @@
 {
   "name": "@ravshansbox/pi-vscode",
-  "version": "0.0.0",
+  "version": "0.5.13",
   "description": "VS Code editor context extension for pi",
   "type": "module",
   "packageManager": "pnpm@12.30.1",
