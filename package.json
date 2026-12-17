@@ -7,7 +7,7 @@
   "version": "0.2.0",
   "publisher": "ravshansbox",
   "engines": {
-    "vscode": "^1.146.0"
+    "vscode": "^1.107.0"
   },
   "categories": [
     "AI",
@@ -25,7 +25,7 @@
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.11",
-    "@types/vscode": "^1.146.0",
+    "@types/vscode": "~1.107.0",
     "@types/ws": "^8.18.2",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",

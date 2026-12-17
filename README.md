@@ -26,7 +26,7 @@ pi install npm:@ravshansbox/pi-vscode
 
 ### 2. Install VS Code Extension
 
-The VS Code extension requires VS Code 1.146 or later.
+The VS Code extension requires VS Code 1.107 or later.
 
 The pi extension will auto-install the VS Code extension when you run `pi` in a VS Code terminal.
 
